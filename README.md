@@ -23,7 +23,7 @@ To uninstall, use Windows **Settings > Apps**.
 | Filter  | cutoff (exponential between Low and High) | Type: LP12/LP24/HP12/HP24/Band/Notch/Peak, Low, High, Reso |
 | Pan     | pan position | Depth |
 | Width   | stereo width (mid/side) | Min, Max (0–200 %) |
-| Time    | time offset (tape stop, half-time, stutter) | Range in ms or tempo-synced (1/32 to 1 bar) |
+| Time    | how far behind real time playback runs (tape stop, half-time, stutter, reverse) | Range (Cycle, 2x Cycle, synced notes or ms), Crossfade, Tape Tone |
 | Noise   | noise level | Level, Color (dark/bright), Follow (ducks to the input), Stereo |
 | Crush   | bit depth + sample-rate reduction | Bits, Downsample, Treble Tame (smooths harshness as the crush gets stronger) |
 | Drive   | drive amount | Type: Soft/Hard/Fold/Tube/Rectify, Drive, Tone, Output |
@@ -37,9 +37,29 @@ To uninstall, use Windows **Settings > Apps**.
 - **Phase** (offset), **Smooth** (click-free modulation), **Mix**.
 - **Multiband**: 1 band or 3 bands (Linkwitz-Riley crossovers, with adjustable Lo/Hi). Each band has its own wave and its own Amount.
 
+## Time module tips
+
+- Set **Range = Cycle** (the default) and the top of the wave equals one full cycle, so every shape stays in time at any tempo:
+  - flat at 0: normal playback
+  - a ramp to 0.5 (shape "Half-Time"): half speed
+  - steps (shapes "Stutter 2/4/8/16"): tempo-locked repeats and rolls
+  - "Tape Stop" and "Tape Start": the tape slows to a stop, or speeds up from a stop
+  - Saw Up with **2x Cycle**: reverse playback. Saw Down with Cycle: double speed.
+- Every jump in the wave is crossfaded (set the length with **Crossfade**), so stutters and loop points don't click.
+- **Tape Tone** darkens the sound as playback slows, like real tape.
+
 ## Global controls
 
-Input and output gain, global Mix, Trigger Threshold, Detector (main input or **sidechain** bus), and Trigger mode (Loop or One-shot).
+Input and output gain, global Mix, Trigger Threshold, Detector (main input or **sidechain** bus), Trigger mode (Loop or One-shot),
+and **Soft Clip**: a gentle output limiter, on by default.
+
+## Easier editing
+
+- Each module shows only its essential controls. **More controls** adds phase, smoothing, the envelope follower and the crossover settings.
+- **Draw**: paint the wave as steps on the grid. It's the quickest way to make gates and stutter patterns.
+- **Undo / Redo** for wave edits.
+- **Dice** randomises the selected module with a new wave, rate and settings, kept in musically useful ranges.
+- Hover over any control to see what it does.
 
 ## Wave editor
 
@@ -55,11 +75,11 @@ Input and output gain, global Mix, Trigger Threshold, Detector (main input or **
 The left rack holds the power switches and lets you reorder modules with the arrows. Audio runs from top to bottom.
 Module order and every wave are saved with the plugin state.
 
-## Factory presets
+## Presets
 
-Init, Pump 1/4, Multiband Pump, Half-Time, Tape Stop (1 Bar), Filter Wobble 1/8, Stereo Swirl, Lo-Fi Gate,
-Reverb Swells, Kick Ducker (Sidechain), Noise Riser, Flanger Sweep, Drive Swells, Envelope Filter.
-They also show up as programs in your DAW.
+There are 47 factory presets in 9 categories: Basics, Pump, Rhythm, Time, Filter, Stereo, Lo-Fi, Space and Transition.
+Step through them with the **< >** buttons. **Save** stores your own sounds in `Documents/MotionForge/Presets`,
+and they appear under "User" in the preset list. Factory presets also show up as programs in your DAW.
 
 ## Building
 

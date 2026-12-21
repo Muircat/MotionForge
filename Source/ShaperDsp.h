@@ -7,6 +7,8 @@ struct ModContext
 {
     double sampleRate = 44100.0;
     double bpm = 120.0;
+    double cycleBeats = 1.0; // length of one wave cycle in beats
+    float smoothCoef = 1.0f; // used by modules that do their own smoothing (Time)
     float p[kNumSpecific] {}; // raw module-specific parameter values
 };
 
@@ -197,31 +199,112 @@ struct WidthDsp : ShaperDsp
 // =============================================================================================
 struct TimeDsp : ShaperDsp
 {
-    static constexpr double kMaxSeconds = 6.0;
+    // The wave sets how far behind real time the output plays. Continuous slopes bend pitch
+    // like tape. Any sudden jump (stutter step, wave reset, loop, tempo change) is handled
+    // by a constant-power crossfade between two read heads instead of a hard jump, so
+    // it doesn't click.
+    static constexpr double kMaxSeconds = 8.0;
     dsp::DelayLine dl[2];
-    float dSm = 0;
     double sr = 44100;
+    float headA = 0, headB = 0, prevTarget = 0, fadePos = 0, lastHead = 0, speedSm = 1.0f;
+    float rawPrev = 0, targetSm = 0;
+    bool fading = false, pending = false;
+    dsp::OnePole toneLp[2];
+
     void prepare (double rate, int) override
     {
         sr = rate;
         for (auto& d : dl) d.prepare ((int) (rate * kMaxSeconds) + 8);
-        dSm = 0;
+        reset();
     }
-    void reset() override { for (auto& d : dl) d.reset(); dSm = 0; }
+    void reset() override
+    {
+        for (auto& d : dl) d.reset();
+        headA = headB = prevTarget = lastHead = rawPrev = targetSm = 0; fadePos = 0; fading = false; pending = false; speedSm = 1.0f;
+        toneLp[0].z = toneLp[1].z = 0;
+    }
+
+    inline float tap (int ch, float d, float dry) const
+    {
+        // below 2 samples blend toward the dry input: zero delay is exactly the input (no comb)
+        if (d < 2.0f) return dry + (dl[ch].read (2.0f) - dry) * (d * 0.5f);
+        return dl[ch].read (d);
+    }
+
     void process (float* L, float* R, const float* mod, int n, const ModContext& c) override
     {
         const int unit = (int) c.p[0];
-        double rangeSec = unit == 0 ? c.p[1] * 0.001 : timeUnitBeats (unit) * 60.0 / juce::jmax (20.0, c.bpm);
-        rangeSec = juce::jlimit (0.0, kMaxSeconds - 0.01, rangeSec);
-        const float rangeSamples = (float) (rangeSec * sr);
-        const float a = dsp::OnePole::coef (800.0f, sr); // de-zipper only; Smooth knob does the musical part
+        double rangeSec = unit == 0 ? c.p[1] * 0.001
+                                    : timeUnitBeats (unit, c.cycleBeats) * 60.0 / juce::jmax (20.0, c.bpm);
+        rangeSec = juce::jlimit (0.0, kMaxSeconds - 0.05, rangeSec);
+        const float range = (float) (rangeSec * sr);
+        const float fadeInc = 1.0f / juce::jmax (16.0f, c.p[2] * 0.001f * (float) sr);
+        const float toneAmt = c.p[3] * 0.01f;
+        constexpr float jump = 4.0f; // samples per sample: anything faster is treated as a cut
+        const float aSpeed = dsp::OnePole::coef (30.0f, sr);
+        const float halfPi = juce::MathConstants<float>::halfPi;
+
         for (int i = 0; i < n; ++i)
         {
-            dl[0].push (L[i]); dl[1].push (R[i]);
-            dSm += a * (mod[i] * rangeSamples - dSm);
-            const float d = juce::jmax (1.0f, dSm + 1.0f);
-            L[i] = dl[0].read (d);
-            R[i] = dl[1].read (d);
+            const float xl = L[i], xr = R[i];
+            dl[0].push (xl); dl[1].push (xr);
+
+            // Smooth knob rounds off gradual movement only; jumps pass straight to the crossfader
+            const float raw = juce::jlimit (0.0f, range, mod[i] * range);
+            if (std::abs (raw - rawPrev) > jump) targetSm = raw;
+            else targetSm += c.smoothCoef * (raw - targetSm);
+            rawPrev = raw;
+            const float target = targetSm;
+            const float delta = target - prevTarget;
+            prevTarget = target;
+
+            // While the wave is mid-jump (moving faster than tape could), keep playing the
+            // current head. Once it lands, crossfade to the new position. A head never sweeps
+            // through the buffer at extreme speed, which would sound garbled.
+            const bool moving = std::abs (delta) > jump;
+            if (! fading)
+            {
+                if (moving) pending = true;
+                else if (pending || std::abs (target - headA) > jump)
+                {
+                    headB = target; fading = true; fadePos = 0.0f; pending = false;
+                }
+                else headA = target;
+            }
+            else if (! moving) headB = target;
+
+            float yl, yr, head;
+            if (fading)
+            {
+                const float ga = std::cos (fadePos * halfPi), gb = std::sin (fadePos * halfPi);
+                yl = tap (0, headA, xl) * ga + tap (0, headB, xl) * gb;
+                yr = tap (1, headA, xr) * ga + tap (1, headB, xr) * gb;
+                head = fadePos < 0.5f ? headA : headB;
+                fadePos += fadeInc;
+                if (fadePos >= 1.0f) { fading = false; headA = headB; }
+            }
+            else
+            {
+                yl = tap (0, headA, xl);
+                yr = tap (1, headA, xr);
+                head = headA;
+            }
+
+            // tape tone: darker as playback speed falls toward zero (or runs backwards)
+            const float dh = head - lastHead;
+            lastHead = head;
+            if (std::abs (dh) <= jump) speedSm += aSpeed * ((1.0f - dh) - speedSm);
+            if (toneAmt > 0.001f)
+            {
+                const float spd = juce::jlimit (0.03f, 1.0f, std::abs (speedSm));
+                const float fc = 18000.0f + (18000.0f * std::pow (spd, 1.7f) - 18000.0f) * toneAmt;
+                const float a = dsp::OnePole::coef (juce::jlimit (60.0f, (float) sr * 0.45f, fc), sr);
+                yl = toneLp[0].lp (yl, a);
+                yr = toneLp[1].lp (yr, a);
+            }
+            else { toneLp[0].z = yl; toneLp[1].z = yr; }
+
+            L[i] = yl; R[i] = yr;
         }
     }
 };

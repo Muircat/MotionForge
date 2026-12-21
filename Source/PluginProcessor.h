@@ -1,6 +1,7 @@
 #pragma once
 #include "ShaperDsp.h"
 #include "ShapeCurve.h"
+#include "Presets.h"
 
 namespace mf
 {
@@ -75,13 +76,17 @@ public:
     std::atomic<int> curveEditCounter { 0 }; // bumped when curves change from outside the editor
 
     static juce::StringArray factoryPresetNames();
+    void setParam (const juce::String& id, float value);
+    std::unique_ptr<juce::XmlElement> createStateXml();
+    void loadStateXml (const juce::XmlElement& xml);
+    juce::String presetName { "Init" };
+    void randomizeModule (int slot);
 
 private:
     void processChunk (float* L, float* R, const float* scL, const float* scR, int n,
                        const std::vector<int>& noteTrigs, double ppqStart, bool ppqValid, double bpm);
     void processSlot (Slot& s, float* L, float* R, int n, double ppqStart, double bpm,
                       const uint8_t* trig, const float* det);
-    void setParam (const juce::String& id, float value);
     void resetToDefaults();
     void applyPreset (int index);
 
@@ -101,7 +106,7 @@ private:
     juce::LinearSmoothedValue<float> inG, outG, gMix;
     int currentProgram = 0;
 
-    std::atomic<float>* pIn {}, *pOut {}, *pMix {}, *pThr {}, *pDet {}, *pRetrig {};
+    std::atomic<float>* pIn {}, *pOut {}, *pMix {}, *pThr {}, *pDet {}, *pRetrig {}, *pClip {};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Processor)
 };

@@ -16,6 +16,7 @@ Processor::Processor()
     pThr = apvts.getRawParameterValue (gid::trigThr);
     pDet = apvts.getRawParameterValue (gid::detSrc);
     pRetrig = apvts.getRawParameterValue (gid::retrig);
+    pClip = apvts.getRawParameterValue (gid::clip);
 
     for (int m = 0; m < kNumModules; ++m)
     {
@@ -204,11 +205,22 @@ void Processor::processChunk (float* L, float* R, const float* scL, const float*
     outG.setTargetValue (dsp::dbToGain (pOut->load()));
     const float* dL = dry.getReadPointer (0);
     const float* dR = dry.getReadPointer (1);
+    const bool clip = pClip->load() > 0.5f;
+    auto soft = [] (float x)
+    {
+        // transparent below -1 dBFS, smooth knee into a 0 dBFS ceiling
+        constexpr float t = 0.89f;
+        const float a = std::abs (x);
+        if (a <= t) return x;
+        const float y = t + (1.0f - t) * std::tanh ((a - t) / (1.0f - t));
+        return x < 0 ? -y : y;
+    };
     for (int i = 0; i < n; ++i)
     {
         const float m = gMix.getNextValue(), g = outG.getNextValue();
         L[i] = (dL[i] + m * (L[i] - dL[i])) * g;
         R[i] = (dR[i] + m * (R[i] - dR[i])) * g;
+        if (clip) { L[i] = soft (L[i]); R[i] = soft (R[i]); }
     }
 }
 
@@ -310,10 +322,13 @@ void Processor::processSlot (Slot& s, float* L, float* R, int n, double ppqStart
     // ---- per band: wave -> modulation -> effect ----
     ModContext ctx;
     ctx.sampleRate = sr; ctx.bpm = bpm;
+    ctx.cycleBeats = mode == ModeHz ? (bpm / 60.0) / juce::jmax (0.01, (double) s.hz->load()) : lenBeats;
     for (int k = 0; k < kNumSpecific; ++k) ctx.p[k] = s.sp[k] ? s.sp[k]->load() : 0.0f;
 
     const float smMs = s.smooth->load();
-    const float aSm = smMs < 0.02f ? 1.0f : 1.0f - std::exp (-1.0f / (smMs * 0.001f * (float) sr));
+    float aSm = smMs < 0.02f ? 1.0f : 1.0f - std::exp (-1.0f / (smMs * 0.001f * (float) sr));
+    ctx.smoothCoef = aSm;
+    if (s.type == Time) aSm = 1.0f; // Time smooths internally (jumps are crossfaded, not smeared)
     const float* xsrc = envMode ? s.envX.data() : s.ph.data();
 
     for (int b = 0; b < nb; ++b)
@@ -376,7 +391,7 @@ void Processor::moveModule (int pos, int delta)
 // =============================================================================================
 // State
 // =============================================================================================
-void Processor::getStateInformation (juce::MemoryBlock& destData)
+std::unique_ptr<juce::XmlElement> Processor::createStateXml()
 {
     auto state = apvts.copyState();
     if (auto old = state.getChildWithName ("CURVES"); old.isValid()) state.removeChild (old, nullptr);
@@ -390,16 +405,14 @@ void Processor::getStateInformation (juce::MemoryBlock& destData)
     for (int i = 0; i < kNumModules; ++i) ord.add (juce::String (order[(size_t) i].load()));
     curves.setProperty ("order", ord.joinIntoString (","), nullptr);
     curves.setProperty ("program", currentProgram, nullptr);
+    curves.setProperty ("presetName", presetName, nullptr);
     state.appendChild (curves, nullptr);
-
-    if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
+    return state.createXml();
 }
 
-void Processor::setStateInformation (const void* data, int sizeInBytes)
+void Processor::loadStateXml (const juce::XmlElement& xml)
 {
-    auto xml = getXmlFromBinary (data, sizeInBytes);
-    if (xml == nullptr) return;
-    auto tree = juce::ValueTree::fromXml (*xml);
+    auto tree = juce::ValueTree::fromXml (xml);
     if (! tree.hasType (apvts.state.getType())) return;
 
     if (auto curves = tree.getChildWithName ("CURVES"); curves.isValid())
@@ -424,10 +437,21 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
             if (ok) for (int i = 0; i < kNumModules; ++i) order[(size_t) i].store (ord[i].getIntValue());
         }
         currentProgram = (int) curves.getProperty ("program", 0);
+        presetName = curves.getProperty ("presetName", "Init").toString();
         tree.removeChild (curves, nullptr);
     }
     apvts.replaceState (tree);
     ++curveEditCounter;
+}
+
+void Processor::getStateInformation (juce::MemoryBlock& destData)
+{
+    if (auto xml = createStateXml()) copyXmlToBinary (*xml, destData);
+}
+
+void Processor::setStateInformation (const void* data, int sizeInBytes)
+{
+    if (auto xml = getXmlFromBinary (data, sizeInBytes)) loadStateXml (*xml);
 }
 
 // =============================================================================================
@@ -435,12 +459,12 @@ void Processor::setStateInformation (const void* data, int sizeInBytes)
 // =============================================================================================
 juce::StringArray Processor::factoryPresetNames()
 {
-    return { "Init", "Pump 1/4", "Multiband Pump", "Half-Time", "Tape Stop (1 Bar)", "Filter Wobble 1/8",
-             "Stereo Swirl", "Lo-Fi Gate", "Reverb Swells", "Kick Ducker (Sidechain)", "Noise Riser",
-             "Flanger Sweep", "Drive Swells", "Envelope Filter" };
+    juce::StringArray n;
+    for (auto& p : factoryPresets()) n.add (p.name);
+    return n;
 }
 
-int Processor::getNumPrograms() { return factoryPresetNames().size(); }
+int Processor::getNumPrograms() { return (int) factoryPresets().size(); }
 const juce::String Processor::getProgramName (int index) { return factoryPresetNames()[index]; }
 
 void Processor::setCurrentProgram (int index)
@@ -449,6 +473,7 @@ void Processor::setCurrentProgram (int index)
     currentProgram = index;
     resetToDefaults();
     applyPreset (index);
+    presetName = factoryPresets()[(size_t) index].name;
     ++curveEditCounter;
 }
 
@@ -472,65 +497,56 @@ void Processor::resetToDefaults()
 
 void Processor::applyPreset (int index)
 {
-    auto rateIdx = [] (const char* name) { return (float) syncRateNames().indexOf (name); };
-    auto P = [this] (int m, const char* id, float v) { setParam (pid (m, id), v); };
-    auto C = [this] (int m, int b, const char* shape) { setCurve (m, b, curve::makePreset (shape)); };
+    PresetBuilder b;
+    b.setParamFn = [this] (const juce::String& id, float v) { setParam (id, v); };
+    b.setCurveFn = [this] (int m, int band, CurvePoints p) { setCurve (m, band, std::move (p)); };
+    factoryPresets()[(size_t) index].apply (b);
+}
 
-    switch (index)
+void Processor::randomizeModule (int m)
+{
+    juce::Random r;
+    static const std::vector<std::vector<const char*>> shapes = {
+        { "Pump", "Pump Soft", "Pump Hard", "Pump x2", "Trance Gate", "Dotted Gate", "Gate 1/16", "Sine", "Random Steps" },
+        { "Sine", "Sine x2", "Triangle", "Exp Up", "Exp Down", "Saw Down", "Trance Gate", "Random Smooth", "Bounce" },
+        { "Sine", "Sine x2", "Square", "Triangle", "Random Steps" },
+        { "Sine", "Triangle", "Saw Up", "Square", "Random Smooth" },
+        { "Half-Time", "Tape Stop", "Tape Start", "Stutter 2", "Stutter 4", "Stutter 8", "Stutter Build" },
+        { "Exp Up", "Saw Down", "Gate 1/16", "Random Steps", "Offbeat" },
+        { "Square", "Saw Up", "Exp Up", "Random Steps", "Trance Gate" },
+        { "Saw Down", "Exp Down", "Gate 1/16", "Square", "Random Steps" },
+        { "Triangle", "Sine", "Sine x2", "Exp Up", "Random Smooth" },
+        { "Saw Up", "Exp Up", "Offbeat", "Square", "Random Steps" },
+    };
+    static const char* rates[] = { "1/16", "1/8", "1/8 T", "1/4", "1/4 D", "1/2", "1 Bar", "2 Bars" };
+    static const char* timeRates[] = { "1/4", "1/2", "1 Bar" };
+
+    const auto& list = shapes[(size_t) m];
+    const char* shape = list[(size_t) r.nextInt ((int) list.size())];
+    for (int b = 0; b < kMaxBands; ++b) setCurve (m, b, curve::makePreset (shape));
+    setParam (pid (m, "on"), 1);
+    setParam (pid (m, "mode"), ModeSync);
+    setParam (pid (m, "rate"), (float) syncRateNames().indexOf (m == Time ? timeRates[r.nextInt (3)] : rates[r.nextInt (8)]));
+
+    const auto& sp = specificParams (m);
+    for (size_t i = 0; i < sp.size(); ++i)
     {
-        case 0: break;
-        case 1: P (Volume, "rate", rateIdx ("1/4")); C (Volume, 0, "Pump"); break;
-        case 2:
-            P (Volume, "bands", 1); P (Volume, "xlo", 180); P (Volume, "xhi", 3000);
-            C (Volume, 0, "Pump Hard"); C (Volume, 1, "Pump"); C (Volume, 2, "Flat Top");
-            P (Volume, "amt1", 60);
-            break;
-        case 3:
-            P (Volume, "on", 0); P (Time, "on", 1); P (Time, "rate", rateIdx ("1/2"));
-            P (Time, "unit", 4); P (Time, "smooth", 3); C (Time, 0, "Half-Time");
-            break;
-        case 4:
-            P (Volume, "on", 0); P (Time, "on", 1); P (Time, "rate", rateIdx ("1 Bar"));
-            P (Time, "unit", 4); P (Time, "smooth", 4); C (Time, 0, "Tape Stop");
-            break;
-        case 5:
-            P (Volume, "on", 0); P (Filter, "on", 1); P (Filter, "type", 1); P (Filter, "rate", rateIdx ("1/8"));
-            P (Filter, "lo", 150); P (Filter, "hi", 3000); P (Filter, "res", 55); C (Filter, 0, "Sine");
-            break;
-        case 6:
-            P (Volume, "on", 0);
-            P (Pan, "on", 1); P (Pan, "rate", rateIdx ("1 Bar")); P (Pan, "depth", 80); C (Pan, 0, "Sine");
-            P (Width, "on", 1); P (Width, "rate", rateIdx ("1/2")); P (Width, "min", 60); P (Width, "max", 180); C (Width, 0, "Triangle");
-            P (Liquid, "on", 1); P (Liquid, "type", 1); P (Liquid, "rate", rateIdx ("2 Bars")); P (Liquid, "mix", 50); C (Liquid, 0, "Triangle");
-            break;
-        case 7:
-            P (Volume, "rate", rateIdx ("1 Bar")); C (Volume, 0, "Trance Gate"); P (Volume, "smooth", 2);
-            P (Crush, "on", 1); P (Crush, "rate", rateIdx ("2 Bars")); P (Crush, "bits", 4); P (Crush, "down", 12); C (Crush, 0, "Saw Up");
-            break;
-        case 8:
-            P (Volume, "on", 0); P (Reverb, "on", 1); P (Reverb, "rate", rateIdx ("1/2")); P (Reverb, "size", 85); C (Reverb, 0, "Saw Up");
-            break;
-        case 9:
-            P (Volume, "mode", ModeAudio); P (Volume, "rate", rateIdx ("1/4")); C (Volume, 0, "Pump");
-            setParam (gid::retrig, 1); setParam (gid::detSrc, 1); setParam (gid::trigThr, -20);
-            break;
-        case 10:
-            P (Volume, "on", 0);
-            P (Noise, "on", 1); P (Noise, "rate", rateIdx ("4 Bars")); P (Noise, "level", -10); P (Noise, "color", 40); C (Noise, 0, "Saw Up");
-            P (Filter, "on", 1); P (Filter, "type", 2); P (Filter, "rate", rateIdx ("4 Bars")); P (Filter, "lo", 20); P (Filter, "hi", 1500); C (Filter, 0, "Saw Up");
-            break;
-        case 11:
-            P (Volume, "on", 0); P (Liquid, "on", 1); P (Liquid, "type", 0); P (Liquid, "rate", rateIdx ("2 Bars")); P (Liquid, "fb", 70); C (Liquid, 0, "Triangle");
-            break;
-        case 12:
-            P (Volume, "on", 0); P (Drive, "on", 1); P (Drive, "type", 3); P (Drive, "rate", rateIdx ("1/4")); P (Drive, "drive", 30); C (Drive, 0, "Saw Down");
-            break;
-        case 13:
-            P (Volume, "on", 0); P (Filter, "on", 1); P (Filter, "source", 1); P (Filter, "type", 0); P (Filter, "res", 60);
-            P (Filter, "lo", 200); P (Filter, "hi", 6000); P (Filter, "atk", 2); P (Filter, "rel", 120); C (Filter, 0, "Saw Up");
-            break;
-        default: break;
+        const juce::String id (sp[i].id);
+        if (id == "out" || id == "level" || id == "ms") continue; // keep levels safe
+        if (m == Time && id == "unit") { setParam (pid (m, "unit"), (float) tu::Cycle); continue; }
+        if (m == Volume) { setParam (pid (m, id.toRawUTF8()), 70.0f + r.nextFloat() * 30.0f); continue; }
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (pid (m, sp[i].id))))
+            p->setValueNotifyingHost (sp[i].choices.empty() ? 0.15f + 0.7f * r.nextFloat()
+                                                            : p->convertTo0to1 ((float) r.nextInt ((int) sp[i].choices.size())));
     }
+    if (m == Filter)
+    {
+        // keep the sweep musical: low below high
+        const float lo = 80.0f + r.nextFloat() * 600.0f;
+        setParam (pid (m, "lo"), lo);
+        setParam (pid (m, "hi"), lo * (4.0f + r.nextFloat() * 20.0f));
+    }
+    ++curveEditCounter;
 }
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor (*this); }

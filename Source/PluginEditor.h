@@ -62,6 +62,8 @@ public:
 
     int grid = 8;
     bool snap = true;
+    bool drawMode = false;
+    std::function<void()> onBeginEdit; // called before any change, for undo
 
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -86,7 +88,11 @@ private:
     Processor& proc;
     int slotIdx = 0, bandIdx = 0;
     CurvePoints pts;
-    enum class Drag { None, Point, Tension } drag = Drag::None;
+    void paintSteps (juce::Point<float> pos);
+    enum class Drag { None, Point, Tension, Draw } drag = Drag::None;
+    std::vector<float> stepVals;
+    int lastStep = -1;
+    float lastStepY = 0;
     int dragIndex = -1;
     float startTension = 0, startY = 0;
     int hoverPoint = -1, hoverHandle = -1;
@@ -109,7 +115,14 @@ private:
     int slot;
     juce::Colour colour;
     juce::OwnedArray<juce::Component> owned;
-    std::vector<juce::Component*> row1, row2;
+    std::vector<juce::Component*> row1, row2; // row1 = essentials, row2 = advanced
+    juce::TextButton advBtn;
+    juce::Component* timeMs = nullptr;
+    bool shownAdvanced = false;
+public:
+    static inline bool showAdvanced = false;
+    std::function<void()> onAdvancedToggled;
+private:
     Combo* mode {}, *rate {}, *source {}, *bands {};
     Knob* hz {}, *atk {}, *rel {}, *egain {}, *xlo {}, *xhi {}, *amt[kMaxBands] {};
     int lastState = -1;
@@ -158,6 +171,24 @@ private:
     void selectModule (int slot);
     void selectBand (int b);
     void modifyCurve (std::function<void (CurvePoints&)> fn);
+    void pushUndo (std::vector<std::pair<int, int>> targets);
+    void applyHistory (bool isUndo);
+    void refreshPresetList();
+    void loadPresetById (int id);
+    void stepPreset (int delta);
+    void savePreset();
+
+    struct Snapshot { std::vector<std::tuple<int, int, CurvePoints>> items; };
+    std::vector<Snapshot> undoStack, redoStack;
+    juce::Array<juce::File> userPresets;
+    std::unique_ptr<juce::FileChooser> chooser;
+    static juce::File presetFolder();
+    juce::TooltipWindow tooltips { this, 600 };
+    juce::TextButton prevBtn { "<" }, nextBtn { ">" }, saveBtn { "Save" };
+    juce::ToggleButton clipBtn { "Soft Clip" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> clipAtt;
+    juce::ToggleButton drawBtn { "Draw" };
+    juce::TextButton undoBtn { "Undo" }, redoBtn { "Redo" }, diceBtn { "Dice" };
 
     Processor& proc;
     LnF lnf;

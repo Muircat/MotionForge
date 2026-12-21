@@ -15,6 +15,13 @@ else()
         GIT_TAG 8.0.4
         GIT_SHALLOW ON)
     FetchContent_MakeAvailable(JUCE)
+    juce_add_console_app(ClickTest PRODUCT_NAME "ClickTest")
+    target_sources(ClickTest PRIVATE tests/ClickTest.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_include_directories(ClickTest PRIVATE Source)
+    target_compile_definitions(ClickTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+        JucePlugin_Name="MotionForge" JUCE_STANDALONE_APPLICATION=1 JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_link_libraries(ClickTest PRIVATE juce::juce_audio_utils juce::juce_dsp
+        PUBLIC juce::juce_recommended_config_flags)
 endif()
 
 option(MOTIONFORGE_BUILD_TESTS "Build the offline render test" OFF)
@@ -58,5 +65,12 @@ if(MOTIONFORGE_BUILD_TESTS)
     target_compile_definitions(RenderTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
         JucePlugin_Name="MotionForge" JUCE_STANDALONE_APPLICATION=1 JUCE_MODAL_LOOPS_PERMITTED=1)
     target_link_libraries(RenderTest PRIVATE juce::juce_audio_utils juce::juce_dsp
+        PUBLIC juce::juce_recommended_config_flags)
+    juce_add_console_app(ClickTest PRODUCT_NAME "ClickTest")
+    target_sources(ClickTest PRIVATE tests/ClickTest.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_include_directories(ClickTest PRIVATE Source)
+    target_compile_definitions(ClickTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+        JucePlugin_Name="MotionForge" JUCE_STANDALONE_APPLICATION=1 JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_link_libraries(ClickTest PRIVATE juce::juce_audio_utils juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags)
 endif()

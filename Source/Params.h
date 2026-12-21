@@ -1,5 +1,6 @@
 #pragma once
 #include "Common.h"
+#include <map>
 
 namespace mf
 {
@@ -76,8 +77,10 @@ inline const std::vector<SpecParam>& specificParams (int t)
         { { "min", "Min", 0, 200, 0, -1, "%", {} },
           { "max", "Max", 0, 200, 200, -1, "%", {} } },
         // Time
-        { { "unit", "Range", 0, 6, 4, -1, "", { "ms", "1/32", "1/16", "1/8", "1/4", "1/2", "1 Bar" } },
-          { "ms", "Range ms", 1, 2000, 250, 250, "ms", {} } },
+        { { "unit", "Range", 0, 8, 7, -1, "", { "ms", "1/32", "1/16", "1/8", "1/4", "1/2", "1 Bar", "Cycle", "2x Cycle" } },
+          { "ms", "Range ms", 1, 4000, 250, 250, "ms", {} },
+          { "xfade", "Crossfade", 0.5f, 50, 8, 8, "ms", {} },
+          { "tone", "Tape Tone", 0, 100, 30, -1, "%", {} } },
         // Noise
         { { "level", "Level", -60, 6, -12, -1, "dB", {} },
           { "color", "Color", -100, 100, 0, -1, "%", {} },
@@ -132,10 +135,12 @@ inline juce::StringArray syncRateNames()
     return s;
 }
 
-// Range choices for Time module's "unit" param (index 0 = ms)
-inline double timeUnitBeats (int idx)
+// Range choices for Time module's "unit" param (index 0 = ms; 7/8 = relative to the wave's cycle)
+inline double timeUnitBeats (int idx, double cycleBeats)
 {
     static const double b[] = { 0.0, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0 };
+    if (idx == 7) return cycleBeats;
+    if (idx == 8) return 2.0 * cycleBeats;
     return b[juce::jlimit (0, 6, idx)];
 }
 
@@ -153,10 +158,52 @@ namespace gid
     static constexpr const char* trigThr = "trigThr";
     static constexpr const char* detSrc  = "detSrc";
     static constexpr const char* retrig  = "retrig";
+    static constexpr const char* clip    = "clip";
 }
 
 enum RateMode { ModeSync = 0, ModeHz, ModeMidi, ModeAudio };
 enum SourceMode { SourceLfo = 0, SourceEnv };
+
+// Short help text shown when hovering a control
+inline juce::String tipFor (int module, const juce::String& id)
+{
+    static const std::map<juce::String, juce::String> generic = {
+        { "mode", "Sync: follows DAW tempo. Hz: free-running. MIDI Trig: a note restarts the wave. Audio Trig: a hit restarts the wave." },
+        { "rate", "How long one pass of the wave lasts, in musical time." },
+        { "hz", "Wave speed in cycles per second." },
+        { "phase", "Shifts the wave in time. 50% = start halfway through." },
+        { "smooth", "Rounds off sharp edges in the wave to avoid clicks. Higher = softer." },
+        { "source", "LFO Wave: the wave plays over time. Envelope: the wave maps input loudness (left = quiet, right = loud) to the effect." },
+        { "atk", "Envelope: how fast it reacts to rising level." },
+        { "rel", "Envelope: how fast it falls back." },
+        { "egain", "Envelope: boosts the detected level (moves it right on the wave)." },
+        { "bands", "Split into Low/Mid/High, each with its own wave." },
+        { "xlo", "Low/Mid crossover frequency." },
+        { "xhi", "Mid/High crossover frequency." },
+        { "amt0", "How much this module affects the band (or the whole signal in 1-band mode)." },
+        { "amt1", "How much this module affects the mid band." },
+        { "amt2", "How much this module affects the high band." },
+        { "mix", "Blend between dry and processed signal for this module." },
+    };
+    if (auto it = generic.find (id); it != generic.end()) return it->second;
+    static const std::map<juce::String, juce::String> spec = {
+        { "0depth", "How far the volume dips at the bottom of the wave." },
+        { "1type", "Filter shape." }, { "1lo", "Cutoff at the bottom of the wave." }, { "1hi", "Cutoff at the top of the wave." }, { "1res", "Resonance: a peak at the cutoff." },
+        { "2depth", "How far left/right the wave pans." },
+        { "3min", "Stereo width at the bottom of the wave (0% = mono)." }, { "3max", "Stereo width at the top of the wave." },
+        { "4unit", "What the top of the wave means. Cycle = one full wave length (easiest: stutters and half-time stay in time). 2x Cycle lets a saw play audio backwards." },
+        { "4ms", "Range in milliseconds when Range = ms. Small values give tape wobble and vibrato." },
+        { "4xfade", "Crossfade used whenever the wave jumps, which removes clicks on stutters and loops. Longer = smoother." },
+        { "4tone", "Darkens the sound as playback slows, like real tape." },
+        { "5level", "Noise level at the top of the wave." }, { "5color", "Dark (left) to bright (right) noise." }, { "5follow", "Noise follows the loudness of the input." }, { "5width", "Stereo spread of the noise." },
+        { "6bits", "Bit depth at full crush." }, { "6down", "Sample-rate reduction at full crush." }, { "6treble", "Smooths the harsh fizz as the crush increases." },
+        { "7type", "Distortion character." }, { "7drive", "Drive at the top of the wave." }, { "7tone", "Darker (left) or brighter (right)." }, { "7out", "Output level after drive." },
+        { "8type", "Effect type." }, { "8lo", "Sweep position at the bottom of the wave." }, { "8hi", "Sweep position at the top of the wave." }, { "8fb", "Feedback: more intense, metallic sound." },
+        { "9size", "Room size." }, { "9damp", "Damping: darker tail." }, { "9width", "Stereo width of the tail." }, { "9level", "Reverb return level." },
+    };
+    if (auto it = spec.find (juce::String (module) + id); it != spec.end()) return it->second;
+    return {};
+}
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 {
@@ -171,6 +218,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { gid::trigThr, 1 }, "Trigger Threshold", NormalisableRange<float> (-60.f, 0.f, 0.1f), -24.f, AudioParameterFloatAttributes().withLabel ("dB")));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { gid::detSrc, 1 }, "Detector Source", StringArray { "Main Input", "Sidechain" }, 0));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { gid::retrig, 1 }, "Trigger Mode", StringArray { "Loop", "One-shot" }, 0));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { gid::clip, 1 }, "Soft Clip", true));
 
     for (int m = 0; m < kNumModules; ++m)
     {

@@ -91,6 +91,9 @@ void LnF::drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, in
 // =============================================================================================
 Knob::Knob (juce::AudioProcessorValueTreeState& s, const juce::String& id, const juce::String& name, juce::Colour c)
 {
+    slider.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+    slider.setColour (juce::Slider::textBoxBackgroundColourId, juce::Colours::transparentBlack);
+    slider.setColour (juce::Slider::textBoxTextColourId, ui::text);
     slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 74, 15);
     slider.setColour (juce::Slider::rotarySliderFillColourId, c);
@@ -293,7 +296,8 @@ void WaveEditor::paint (juce::Graphics& g)
     }
     else
     {
-        g.drawText ("click: add point  |  drag: move  |  dbl/right-click: delete  |  drag ring: curve  |  shift: no snap",
+        g.drawText (drawMode ? "DRAW MODE: click or drag to paint steps on the grid  (change Grid for finer steps)"
+                             : "click: add point  |  drag: move  |  dbl/right-click: delete  |  drag ring: curve  |  shift: no snap",
                     r.reduced (6).toNearestInt(), juce::Justification::bottomRight);
     }
 }
@@ -302,12 +306,53 @@ void WaveEditor::mouseMove (const juce::MouseEvent& e)
 {
     const int hp = hitPoint (e.position), hh = hp < 0 ? hitHandle (e.position) : -1;
     if (hp != hoverPoint || hh != hoverHandle) { hoverPoint = hp; hoverHandle = hh; repaint(); }
-    setMouseCursor (hp >= 0 || hh >= 0 ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::CrosshairCursor);
+    setMouseCursor (drawMode ? juce::MouseCursor::CrosshairCursor
+                             : (hp >= 0 || hh >= 0 ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::CrosshairCursor));
+}
+
+void WaveEditor::paintSteps (juce::Point<float> pos)
+{
+    const int g = juce::jmax (1, grid);
+    const int k = juce::jlimit (0, g - 1, (int) (toX (pos.x) * g));
+    const float y = toY (pos.y);
+    if (lastStep < 0) stepVals[(size_t) k] = y;
+    else
+    {
+        // fill every step between the last and current position (fast drags)
+        const int a = juce::jmin (lastStep, k), b = juce::jmax (lastStep, k);
+        for (int j = a; j <= b; ++j)
+        {
+            const float t = b == a ? 1.0f : (float) (j - lastStep) / (float) (k - lastStep);
+            stepVals[(size_t) j] = lastStepY + (y - lastStepY) * juce::jlimit (0.0f, 1.0f, t);
+        }
+    }
+    lastStep = k; lastStepY = y;
+    pts.clear();
+    for (int j = 0; j < g; ++j)
+    {
+        pts.push_back ({ (float) j / g, stepVals[(size_t) j], 0 });
+        pts.push_back ({ (float) (j + 1) / g, stepVals[(size_t) j], 0 });
+    }
+    push();
+    repaint();
 }
 
 void WaveEditor::mouseDown (const juce::MouseEvent& e)
 {
     pts = proc.getCurve (slotIdx, bandIdx);
+    if (onBeginEdit) onBeginEdit();
+
+    if (drawMode && ! e.mods.isPopupMenu())
+    {
+        const int g = juce::jmax (1, grid);
+        stepVals.assign ((size_t) g, 0.0f);
+        for (int j = 0; j < g; ++j) stepVals[(size_t) j] = curve::evalPoints (pts, ((float) j + 0.5f) / g);
+        lastStep = -1;
+        drag = Drag::Draw;
+        paintSteps (e.position);
+        return;
+    }
+
     const int hp = hitPoint (e.position);
     const int hh = hp < 0 ? hitHandle (e.position) : -1;
 
@@ -339,6 +384,7 @@ void WaveEditor::mouseDown (const juce::MouseEvent& e)
 
 void WaveEditor::mouseDrag (const juce::MouseEvent& e)
 {
+    if (drag == Drag::Draw) { paintSteps (e.position); return; }
     if (drag == Drag::Point && dragIndex >= 0 && dragIndex < (int) pts.size())
     {
         auto& p = pts[(size_t) dragIndex];
@@ -372,7 +418,9 @@ void WaveEditor::mouseUp (const juce::MouseEvent&) { drag = Drag::None; dragInde
 
 void WaveEditor::mouseDoubleClick (const juce::MouseEvent& e)
 {
+    if (drawMode) return;
     pts = proc.getCurve (slotIdx, bandIdx);
+    if (onBeginEdit) onBeginEdit();
     const int hp = hitPoint (e.position);
     if (hp > 0 && hp < (int) pts.size() - 1) { pts.erase (pts.begin() + hp); push(); }
     else if (const int hh = hitHandle (e.position); hh >= 0) { pts[(size_t) hh].tension = 0; push(); }
@@ -386,6 +434,8 @@ void WaveEditor::mouseDoubleClick (const juce::MouseEvent& e)
 Knob* ModulePanel::addKnob (const char* id, const juce::String& name)
 {
     auto* k = new Knob (proc.apvts, pid (slot, id), name, colour);
+    k->slider.setTooltip (tipFor (slot, id));
+    k->label.setTooltip (tipFor (slot, id));
     owned.add (k);
     addAndMakeVisible (k);
     return k;
@@ -394,6 +444,8 @@ Knob* ModulePanel::addKnob (const char* id, const juce::String& name)
 Combo* ModulePanel::addCombo (const char* id, const juce::String& name)
 {
     auto* c = new Combo (proc.apvts, pid (slot, id), name);
+    c->box.setTooltip (tipFor (slot, id));
+    c->label.setTooltip (tipFor (slot, id));
     owned.add (c);
     addAndMakeVisible (c);
     return c;
@@ -401,30 +453,42 @@ Combo* ModulePanel::addCombo (const char* id, const juce::String& name)
 
 ModulePanel::ModulePanel (Processor& p, int s) : proc (p), slot (s), colour (moduleColour (s))
 {
+    // essentials
     mode = addCombo ("mode", "Rate Mode");
     rate = addCombo ("rate", "Rate");
     hz = addKnob ("hz", "Rate Hz");
+    row1 = { mode, rate, hz };
+    for (auto& spec : specificParams (s))
+    {
+        auto* c = spec.choices.empty() ? (juce::Component*) addKnob (spec.id, spec.name)
+                                       : (juce::Component*) addCombo (spec.id, spec.name);
+        if (s == Time && juce::String (spec.id) == "ms") timeMs = c;
+        row1.push_back (c);
+    }
+    bands = addCombo ("bands", "Multiband");
+    row1.push_back (bands);
+    row1.push_back (addKnob ("mix", "Mix"));
+
+    // advanced
     auto* phase = addKnob ("phase", "Phase");
     auto* smooth = addKnob ("smooth", "Smooth");
     source = addCombo ("source", "Source");
     atk = addKnob ("atk", "Attack");
     rel = addKnob ("rel", "Release");
     egain = addKnob ("egain", "Env Gain");
-    row1 = { mode, rate, hz, phase, smooth, source, atk, rel, egain };
-
-    const auto& sp = specificParams (s);
-    for (auto& spec : sp)
-        row2.push_back (spec.choices.empty() ? (juce::Component*) addKnob (spec.id, spec.name)
-                                             : (juce::Component*) addCombo (spec.id, spec.name));
-    bands = addCombo ("bands", "Multiband");
     xlo = addKnob ("xlo", "X-Over Lo");
     xhi = addKnob ("xhi", "X-Over Hi");
     static const char* bn[] = { "Low Amt", "Mid Amt", "High Amt" };
     for (int b = 0; b < kMaxBands; ++b) amt[b] = addKnob (("amt" + juce::String (b)).toRawUTF8(), bn[b]);
-    auto* mix = addKnob ("mix", "Mix");
-    row2.push_back (bands); row2.push_back (xlo); row2.push_back (xhi);
-    for (auto* a : amt) row2.push_back (a);
-    row2.push_back (mix);
+    row2 = { phase, smooth, source, atk, rel, egain, xlo, xhi, amt[0], amt[1], amt[2] };
+
+    advBtn.setTooltip ("Show or hide phase, smoothing, envelope follower and multiband controls");
+    advBtn.onClick = [this]
+    {
+        showAdvanced = ! showAdvanced;
+        if (onAdvancedToggled) onAdvancedToggled();
+    };
+    addAndMakeVisible (advBtn);
 
     startTimerHz (10);
 }
@@ -435,8 +499,11 @@ void ModulePanel::paint (juce::Graphics& g)
     g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
     g.setColour (colour.withAlpha (0.6f));
     g.fillRect (0, 0, 3, getHeight());
-    g.setColour (ui::line);
-    g.drawHorizontalLine (getHeight() / 2, 10.0f, (float) getWidth() - 10.0f);
+    if (shownAdvanced)
+    {
+        g.setColour (ui::line);
+        g.drawHorizontalLine (getHeight() / 2, 10.0f, (float) getWidth() - 130.0f);
+    }
 }
 
 void ModulePanel::timerCallback()
@@ -444,11 +511,14 @@ void ModulePanel::timerCallback()
     const int m = (int) proc.apvts.getRawParameterValue (pid (slot, "mode"))->load();
     const bool env = proc.apvts.getRawParameterValue (pid (slot, "source"))->load() > 0.5f;
     const bool multi = proc.apvts.getRawParameterValue (pid (slot, "bands"))->load() > 0.5f;
-    const int state = (m == ModeHz ? 1 : 0) | (env ? 2 : 0) | (multi ? 4 : 0);
+    const bool msUnit = slot == Time && proc.apvts.getRawParameterValue (pid (slot, "unit"))->load() < 0.5f;
+    const int state = (m == ModeHz ? 1 : 0) | (env ? 2 : 0) | (multi ? 4 : 0) | (showAdvanced ? 8 : 0) | (msUnit ? 16 : 0);
     if (state == lastState) return;
     lastState = state;
+    shownAdvanced = showAdvanced;
     rate->setVisible (m != ModeHz);
     hz->setVisible (m == ModeHz);
+    for (auto* c : row2) c->setVisible (shownAdvanced);
     for (auto* c : { (juce::Component*) atk, (juce::Component*) rel, (juce::Component*) egain })
     {
         c->setEnabled (env); c->setAlpha (env ? 1.0f : 0.35f);
@@ -458,34 +528,47 @@ void ModulePanel::timerCallback()
         c->setEnabled (multi); c->setAlpha (multi ? 1.0f : 0.35f);
     }
     amt[0]->label.setText (multi ? "Low Amt" : "Amount", juce::dontSendNotification);
+    if (timeMs != nullptr) { timeMs->setEnabled (msUnit); timeMs->setAlpha (msUnit ? 1.0f : 0.35f); }
+    advBtn.setButtonText (shownAdvanced ? "Fewer controls" : "More controls");
     resized();
+    repaint();
 }
 
 void ModulePanel::resized()
 {
     auto r = getLocalBounds().reduced (10, 6);
-    auto layoutRow = [] (juce::Rectangle<int> area, const std::vector<juce::Component*>& items)
+    advBtn.setBounds (getWidth() - 122, 6, 112, 22);
+    auto layoutRow = [] (juce::Rectangle<int> area, const std::vector<juce::Component*>& items, float maxUnit)
     {
         std::vector<juce::Component*> vis;
         for (auto* c : items) if (c->isVisible()) vis.push_back (c);
         if (vis.empty()) return;
         float total = 0;
         for (auto* c : vis) total += dynamic_cast<Combo*> (c) ? 1.5f : 1.0f;
-        const float unit = juce::jmin (84.0f, (float) area.getWidth() / total);
+        const float unit = juce::jmin (maxUnit, (float) area.getWidth() / total);
         float x = (float) area.getX();
         for (auto* c : vis)
         {
-            const float w = unit * (dynamic_cast<Combo*> (c) ? 1.5f : 1.0f);
-            if (dynamic_cast<Combo*> (c))
-                c->setBounds (juce::Rectangle<int> ((int) x, area.getY() + 8, (int) w, 42));
+            const bool combo = dynamic_cast<Combo*> (c) != nullptr;
+            const float w = unit * (combo ? 1.5f : 1.0f);
+            if (combo)
+                c->setBounds (juce::Rectangle<int> ((int) x, area.getCentreY() - 24, (int) w, 42));
             else
                 c->setBounds (juce::Rectangle<int> ((int) x, area.getY(), (int) w, area.getHeight()));
             x += w;
         }
     };
-    const int h = r.getHeight() / 2;
-    layoutRow (r.removeFromTop (h).reduced (0, 2), row1);
-    layoutRow (r.reduced (0, 2), row2);
+    r.removeFromRight (124);
+    if (shownAdvanced)
+    {
+        const int h = r.getHeight() / 2;
+        layoutRow (r.removeFromTop (h).reduced (0, 2), row1, 84.0f);
+        layoutRow (r.reduced (0, 2), row2, 84.0f);
+    }
+    else
+    {
+        layoutRow (r.withSizeKeepingCentre (r.getWidth(), juce::jmin (r.getHeight(), 120)), row1, 104.0f);
+    }
 }
 
 // =============================================================================================
@@ -566,24 +649,30 @@ Editor::Editor (Processor& p) : AudioProcessorEditor (p), proc (p), wave (p)
 {
     setLookAndFeel (&lnf);
 
-    presetBox.addItemList (Processor::factoryPresetNames(), 1);
-    presetBox.setSelectedItemIndex (proc.getCurrentProgram(), juce::dontSendNotification);
-    presetBox.onChange = [this]
-    {
-        const int idx = presetBox.getSelectedItemIndex();
-        if (idx >= 0) { proc.setCurrentProgram (idx); wave.setTarget (selected, band); }
-    };
-    addAndMakeVisible (presetBox);
+    // ---------------- presets ----------------
+    presetBox.setTooltip ("Factory and user presets. Use < > to step through them.");
+    presetBox.onChange = [this] { if (presetBox.getSelectedId() > 0) loadPresetById (presetBox.getSelectedId()); };
+    prevBtn.onClick = [this] { stepPreset (-1); };
+    nextBtn.onClick = [this] { stepPreset (1); };
+    saveBtn.onClick = [this] { savePreset(); };
+    saveBtn.setTooltip ("Save the current sound as a user preset (Documents/MotionForge/Presets)");
+    for (auto* c : std::initializer_list<juce::Component*> { &presetBox, &prevBtn, &nextBtn, &saveBtn }) addAndMakeVisible (c);
+    refreshPresetList();
 
     const auto gcol = juce::Colour (0xffcfd8dc);
     auto addG = [this] (juce::Component* c) { globals.add (c); addAndMakeVisible (c); };
-    addG (new Knob (proc.apvts, gid::in, "Input", gcol));
-    addG (new Knob (proc.apvts, gid::out, "Output", gcol));
-    addG (new Knob (proc.apvts, gid::mix, "Mix", gcol));
-    addG (new Knob (proc.apvts, gid::trigThr, "Trig Thresh", gcol));
-    addG (new Combo (proc.apvts, gid::detSrc, "Detector"));
-    addG (new Combo (proc.apvts, gid::retrig, "Trigger"));
+    auto* in = new Knob (proc.apvts, gid::in, "Input", gcol);          in->slider.setTooltip ("Input gain");
+    auto* out = new Knob (proc.apvts, gid::out, "Output", gcol);       out->slider.setTooltip ("Output gain");
+    auto* mix = new Knob (proc.apvts, gid::mix, "Mix", gcol);          mix->slider.setTooltip ("Dry/wet for the whole plugin");
+    auto* thr = new Knob (proc.apvts, gid::trigThr, "Trig Thresh", gcol); thr->slider.setTooltip ("How loud a hit must be to restart waves in Audio Trig mode");
+    auto* det = new Combo (proc.apvts, gid::detSrc, "Detector");       det->box.setTooltip ("What Audio Trig and Envelope listen to: this track, or the sidechain input");
+    auto* trg = new Combo (proc.apvts, gid::retrig, "Trigger");        trg->box.setTooltip ("Loop: the wave keeps cycling after a trigger. One-shot: it plays once and holds.");
+    for (auto* c : std::initializer_list<juce::Component*> { in, out, mix, thr, det, trg }) addG (c);
+    clipAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, gid::clip, clipBtn);
+    clipBtn.setTooltip ("Gentle limiter on the output so feedback, drive or noise can't blow your speakers");
+    addAndMakeVisible (clipBtn);
 
+    // ---------------- rack + panels ----------------
     for (int s = 0; s < kNumModules; ++s)
     {
         auto* row = rows.add (new ModuleRow (proc, s));
@@ -597,27 +686,32 @@ Editor::Editor (Processor& p) : AudioProcessorEditor (p), proc (p), wave (p)
         addAndMakeVisible (row);
 
         auto* panel = panels.add (new ModulePanel (proc, s));
+        panel->onAdvancedToggled = [this] { for (auto* pn : panels) pn->repaint(); };
         addChildComponent (panel);
     }
 
+    // ---------------- wave editor + toolbar ----------------
     addAndMakeVisible (wave);
+    wave.onBeginEdit = [this] { pushUndo ({ { selected, band } }); };
 
     static const char* bn[] = { "Low", "Mid", "High" };
     for (int b = 0; b < kMaxBands; ++b)
     {
         bandBtn[b].setButtonText (bn[b]);
-        bandBtn[b].setClickingTogglesState (false);
+        bandBtn[b].setTooltip ("Edit the wave for this band");
         bandBtn[b].onClick = [this, b] { selectBand (b); };
         addAndMakeVisible (bandBtn[b]);
     }
 
     shapeBox.setTextWhenNothingSelected ("Load shape...");
+    shapeBox.setTooltip ("Replace the wave with a ready-made shape");
     shapeBox.addItemList (curve::presetNames(), 1);
     shapeBox.onChange = [this]
     {
-        const auto name = shapeBox.getText();
         if (shapeBox.getSelectedId() > 0)
         {
+            const auto name = shapeBox.getText();
+            pushUndo ({ { selected, band } });
             proc.setCurve (selected, band, curve::makePreset (name));
             shapeBox.setSelectedId (0, juce::dontSendNotification);
         }
@@ -625,47 +719,175 @@ Editor::Editor (Processor& p) : AudioProcessorEditor (p), proc (p), wave (p)
     addAndMakeVisible (shapeBox);
 
     for (int gsz : { 2, 3, 4, 6, 8, 12, 16, 24, 32 }) gridBox.addItem ("Grid " + juce::String (gsz), gsz);
-    gridBox.setSelectedId (8, juce::dontSendNotification);
+    gridBox.setSelectedId (16, juce::dontSendNotification);
+    wave.grid = 16;
+    gridBox.setTooltip ("Grid divisions for snapping and Draw mode");
     gridBox.onChange = [this] { wave.grid = juce::jmax (1, gridBox.getSelectedId()); wave.repaint(); };
     addAndMakeVisible (gridBox);
 
     snapBtn.setToggleState (true, juce::dontSendNotification);
+    snapBtn.setTooltip ("Snap points to the grid (hold Shift to place freely)");
     snapBtn.onClick = [this] { wave.snap = snapBtn.getToggleState(); };
     addAndMakeVisible (snapBtn);
 
+    drawBtn.setTooltip ("Paint the wave as steps: quick way to make gates, stutters and rhythms");
+    drawBtn.onClick = [this] { wave.drawMode = drawBtn.getToggleState(); wave.repaint(); };
+    addAndMakeVisible (drawBtn);
+
+    invertBtn.setTooltip ("Flip the wave upside down");
     invertBtn.onClick = [this] { modifyCurve ([] (CurvePoints& cp) { for (auto& c : cp) { c.y = 1.0f - c.y; } }); };
+    flipBtn.setTooltip ("Reverse the wave left to right");
     flipBtn.onClick = [this]
     {
         modifyCurve ([] (CurvePoints& cp)
         {
-            CurvePoints out;
+            CurvePoints o;
             for (int i = (int) cp.size() - 1; i >= 0; --i)
             {
                 CurvePoint c = cp[(size_t) i];
                 c.x = 1.0f - c.x;
                 c.tension = i > 0 ? -cp[(size_t) i - 1].tension : 0.0f;
-                out.push_back (c);
+                o.push_back (c);
             }
-            cp = out;
+            cp = o;
         });
     };
+    copyBtn.setTooltip ("Copy this wave (paste into any module or band)");
     copyBtn.onClick = [this] { clipboard = proc.getCurve (selected, band); };
-    pasteBtn.onClick = [this] { if (! clipboard.empty()) proc.setCurve (selected, band, clipboard); };
+    pasteBtn.setTooltip ("Paste the copied wave here");
+    pasteBtn.onClick = [this] { if (! clipboard.empty()) { pushUndo ({ { selected, band } }); proc.setCurve (selected, band, clipboard); } };
+    allBandsBtn.setButtonText ("All bands");
+    allBandsBtn.setTooltip ("Copy this band's wave to all three bands");
     allBandsBtn.onClick = [this]
     {
+        pushUndo ({ { selected, 0 }, { selected, 1 }, { selected, 2 } });
         const auto c = proc.getCurve (selected, band);
         for (int b = 0; b < kMaxBands; ++b) proc.setCurve (selected, b, c);
     };
-    for (auto* b : { &invertBtn, &flipBtn, &copyBtn, &pasteBtn, &allBandsBtn }) addAndMakeVisible (b);
+    undoBtn.setTooltip ("Undo the last wave edit");
+    undoBtn.onClick = [this] { applyHistory (true); };
+    redoBtn.setTooltip ("Redo");
+    redoBtn.onClick = [this] { applyHistory (false); };
+    diceBtn.setTooltip ("Randomise this module: new wave, rate and settings (undoable for the wave)");
+    diceBtn.onClick = [this]
+    {
+        pushUndo ({ { selected, 0 }, { selected, 1 }, { selected, 2 } });
+        proc.randomizeModule (selected);
+    };
+    for (auto* b : { &invertBtn, &flipBtn, &copyBtn, &pasteBtn, &allBandsBtn, &undoBtn, &redoBtn, &diceBtn }) addAndMakeVisible (b);
 
     selectModule (0);
     setResizable (true, true);
-    setResizeLimits (980, 640, 1800, 1200);
-    setSize (1140, 720);
+    setResizeLimits (1160, 700, 1900, 1200);
+    setSize (1200, 760);
     startTimerHz (20);
 }
 
 Editor::~Editor() { setLookAndFeel (nullptr); }
+
+// ---------------- presets ----------------
+juce::File Editor::presetFolder()
+{
+    auto f = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("MotionForge").getChildFile ("Presets");
+    f.createDirectory();
+    return f;
+}
+
+void Editor::refreshPresetList()
+{
+    presetBox.clear (juce::dontSendNotification);
+    juce::String cat;
+    const auto& fp = factoryPresets();
+    for (size_t i = 0; i < fp.size(); ++i)
+    {
+        if (cat != fp[i].category) { cat = fp[i].category; presetBox.addSectionHeading (cat); }
+        presetBox.addItem (fp[i].name, (int) i + 1);
+    }
+    userPresets.clear();
+    for (auto& f : presetFolder().findChildFiles (juce::File::findFiles, false, "*.mfpreset"))
+        userPresets.add (f);
+    std::sort (userPresets.begin(), userPresets.end(), [] (const juce::File& a, const juce::File& b)
+               { return a.getFileName().compareIgnoreCase (b.getFileName()) < 0; });
+    if (! userPresets.isEmpty())
+    {
+        presetBox.addSectionHeading ("User");
+        for (int i = 0; i < userPresets.size(); ++i) presetBox.addItem (userPresets[i].getFileNameWithoutExtension(), 1000 + i);
+    }
+    presetBox.setText (proc.presetName, juce::dontSendNotification);
+}
+
+void Editor::loadPresetById (int id)
+{
+    if (id >= 1000)
+    {
+        const auto f = userPresets[id - 1000];
+        if (auto xml = juce::XmlDocument::parse (f))
+        {
+            proc.loadStateXml (*xml);
+            proc.presetName = f.getFileNameWithoutExtension();
+        }
+    }
+    else if (id >= 1) proc.setCurrentProgram (id - 1);
+    undoStack.clear(); redoStack.clear();
+    presetBox.setText (proc.presetName, juce::dontSendNotification);
+    selectModule (selected);
+}
+
+void Editor::stepPreset (int delta)
+{
+    std::vector<int> ids;
+    for (int i = 0; i < (int) factoryPresets().size(); ++i) ids.push_back (i + 1);
+    for (int i = 0; i < userPresets.size(); ++i) ids.push_back (1000 + i);
+    int cur = 0;
+    for (int i = 0; i < (int) ids.size(); ++i)
+        if (presetBox.getItemText (presetBox.indexOfItemId (ids[(size_t) i])) == proc.presetName) { cur = i; break; }
+    const int n = (int) ids.size();
+    loadPresetById (ids[(size_t) (((cur + delta) % n + n) % n)]);
+}
+
+void Editor::savePreset()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Save preset", presetFolder().getChildFile (proc.presetName + ".mfpreset"), "*.mfpreset");
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                              | juce::FileBrowserComponent::warnAboutOverwriting,
+                          [this] (const juce::FileChooser& fc)
+                          {
+                              auto f = fc.getResult();
+                              if (f == juce::File()) return;
+                              f = f.withFileExtension ("mfpreset");
+                              proc.presetName = f.getFileNameWithoutExtension();
+                              if (auto xml = proc.createStateXml()) xml->writeTo (f);
+                              refreshPresetList();
+                          });
+}
+
+// ---------------- undo ----------------
+void Editor::pushUndo (std::vector<std::pair<int, int>> targets)
+{
+    Snapshot snap;
+    for (auto& [s, b] : targets) snap.items.emplace_back (s, b, proc.getCurve (s, b));
+    undoStack.push_back (std::move (snap));
+    if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
+void Editor::applyHistory (bool isUndo)
+{
+    auto& from = isUndo ? undoStack : redoStack;
+    auto& to = isUndo ? redoStack : undoStack;
+    if (from.empty()) return;
+    Snapshot snap = std::move (from.back());
+    from.pop_back();
+    Snapshot opposite;
+    for (auto& [s, b, pts] : snap.items)
+    {
+        opposite.items.emplace_back (s, b, proc.getCurve (s, b));
+        proc.setCurve (s, b, pts);
+    }
+    to.push_back (std::move (opposite));
+    if (! snap.items.empty()) selectModule (std::get<0> (snap.items.front()));
+    wave.setTarget (selected, band);
+}
 
 void Editor::selectModule (int s)
 {
@@ -686,6 +908,7 @@ void Editor::selectBand (int b)
 
 void Editor::modifyCurve (std::function<void (CurvePoints&)> fn)
 {
+    pushUndo ({ { selected, band } });
     auto c = proc.getCurve (selected, band);
     fn (c);
     proc.setCurve (selected, band, c);
@@ -711,9 +934,11 @@ void Editor::timerCallback()
     if (cnt != lastCounter)
     {
         lastCounter = cnt;
-        presetBox.setSelectedItemIndex (proc.getCurrentProgram(), juce::dontSendNotification);
+        presetBox.setText (proc.presetName, juce::dontSendNotification);
         wave.setTarget (selected, band);
     }
+    undoBtn.setEnabled (! undoStack.empty());
+    redoBtn.setEnabled (! redoStack.empty());
     for (auto* r : rows) r->repaint();
 }
 
@@ -728,7 +953,7 @@ void Editor::paint (juce::Graphics& g)
     auto t = headerArea.reduced (16, 0);
     g.setColour (ui::text);
     g.setFont (ui::font (22.0f, true));
-    g.drawText ("MOTIONFORGE", t.removeFromLeft (190), juce::Justification::centredLeft);
+    g.drawText ("MOTIONFORGE", t.removeFromLeft (180), juce::Justification::centredLeft);
 
     g.setColour (ui::textDim);
     g.setFont (ui::font (11.0f, true));
@@ -738,8 +963,7 @@ void Editor::paint (juce::Graphics& g)
     auto ta = titleArea;
     g.setColour (col);
     g.setFont (ui::font (18.0f, true));
-    const juce::String nm = juce::String (moduleName (selected)) + " Shaper";
-    g.drawText (nm, ta.removeFromLeft (170), juce::Justification::centredLeft);
+    g.drawText (juce::String (moduleName (selected)) + " Shaper", ta.removeFromLeft (170), juce::Justification::centredLeft);
     g.setColour (ui::textDim);
     g.setFont (ui::font (13.0f));
     g.drawText (moduleBlurb (selected), ta, juce::Justification::centredLeft);
@@ -749,18 +973,22 @@ void Editor::resized()
 {
     auto r = getLocalBounds();
     headerArea = r.removeFromTop (70);
-
     {
         auto h = headerArea.reduced (12, 6);
-        h.removeFromLeft (200);
-        presetBox.setBounds (h.removeFromLeft (230).withSizeKeepingCentre (230, 28));
-        h.removeFromLeft (20);
+        h.removeFromLeft (184);
+        auto pc = h.removeFromLeft (26 + 4 + 220 + 4 + 26 + 6 + 52).withSizeKeepingCentre (26 + 4 + 220 + 4 + 26 + 6 + 52, 28);
+        prevBtn.setBounds (pc.removeFromLeft (26)); pc.removeFromLeft (4);
+        presetBox.setBounds (pc.removeFromLeft (220)); pc.removeFromLeft (4);
+        nextBtn.setBounds (pc.removeFromLeft (26)); pc.removeFromLeft (6);
+        saveBtn.setBounds (pc.removeFromLeft (52));
+        h.removeFromLeft (16);
         for (auto* c : globals)
         {
             const bool combo = dynamic_cast<Combo*> (c) != nullptr;
-            auto cell = h.removeFromLeft (combo ? 120 : 72);
+            auto cell = h.removeFromLeft (combo ? 112 : 66);
             c->setBounds (combo ? cell.withSizeKeepingCentre (cell.getWidth(), 44) : cell);
         }
+        clipBtn.setBounds (h.removeFromLeft (96).withSizeKeepingCentre (96, 24));
     }
 
     r.reduce (12, 12);
@@ -768,7 +996,7 @@ void Editor::resized()
     rackArea.removeFromTop (24);
     {
         auto rr = rackArea;
-        const int rh = juce::jmin (46, rr.getHeight() / kNumModules);
+        const int rh = juce::jmin (48, rr.getHeight() / kNumModules);
         for (int pos = 0; pos < kNumModules; ++pos)
         {
             const int s = proc.orderAt (pos);
@@ -780,19 +1008,16 @@ void Editor::resized()
 
     titleArea = r.removeFromTop (30);
     auto tb = r.removeFromTop (34).reduced (0, 3);
+    auto place = [&tb] (juce::Component& c, int w) { c.setBounds (tb.removeFromLeft (w)); tb.removeFromLeft (4); };
     if (lastBands == 3)
     {
-        for (auto& b : bandBtn) { b.setBounds (tb.removeFromLeft (56)); tb.removeFromLeft (4); }
-        tb.removeFromLeft (10);
+        for (auto& b : bandBtn) place (b, 46);
+        tb.removeFromLeft (6);
     }
-    shapeBox.setBounds (tb.removeFromLeft (150)); tb.removeFromLeft (6);
-    gridBox.setBounds (tb.removeFromLeft (92)); tb.removeFromLeft (6);
-    snapBtn.setBounds (tb.removeFromLeft (64)); tb.removeFromLeft (6);
-    for (auto* b : { &invertBtn, &flipBtn, &copyBtn, &pasteBtn })
-    {
-        b->setBounds (tb.removeFromLeft (60)); tb.removeFromLeft (4);
-    }
-    if (lastBands == 3) allBandsBtn.setBounds (tb.removeFromLeft (100));
+    place (shapeBox, 128); place (gridBox, 80); place (snapBtn, 58); place (drawBtn, 58);
+    place (invertBtn, 54); place (flipBtn, 56); place (copyBtn, 46); place (pasteBtn, 48);
+    place (undoBtn, 48); place (redoBtn, 46); place (diceBtn, 46);
+    if (lastBands == 3) place (allBandsBtn, 74);
 
     auto panelArea = r.removeFromBottom (196);
     for (auto* p : panels) p->setBounds (panelArea);

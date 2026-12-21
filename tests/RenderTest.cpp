@@ -98,14 +98,50 @@ int main (int argc, char** argv)
     std::printf ("State round-trip: curves %s, order %s, params %s\n", sameCurve ? "OK" : "FAIL", sameOrder ? "OK" : "FAIL", sameParam ? "OK" : "FAIL");
     allOk &= sameCurve && sameOrder && sameParam;
 
+    // Time presets must not click: pure sine in, check the 2nd difference of the output
+    std::printf ("Click check on Time presets (sine in; clean ~0.0004, audible click > ~0.05):\n");
+    for (int i = 0; i < p->getNumPrograms(); ++i)
+    {
+        const juce::String cat (factoryPresets()[(size_t) i].category);
+        if (cat != "Time" && cat != "Transition") continue;
+        Processor q;
+        q.setRateAndBufferSizeDetails (48000, 480);
+        q.prepareToPlay (48000, 480);
+        q.setCurrentProgram (i);
+        q.setParam ("m5_on", 0); // ignore the noise module in transition presets
+        juce::AudioBuffer<float> buf (4, 480); juce::MidiBuffer mb;
+        long t = 0, idx = 0; float y1 = 0, y2 = 0, worst = 0;
+        for (int k = 0; k < 48000 * 6 / 480; ++k)
+        {
+            buf.clear();
+            for (int j = 0; j < 480; ++j, ++t)
+            {
+                const float v = 0.4f * (float) std::sin (2 * juce::MathConstants<double>::pi * 220.0 * t / 48000.0);
+                buf.setSample (0, j, v); buf.setSample (1, j, v);
+            }
+            q.processBlock (buf, mb);
+            for (int j = 0; j < 480; ++j, ++idx)
+            {
+                const float y = buf.getSample (0, j);
+                if (idx > 4800) worst = juce::jmax (worst, std::abs (y - 2 * y1 + y2));
+                y2 = y1; y1 = y;
+            }
+        }
+        const bool ok = worst < 0.05f;
+        std::printf ("  %-28s max click %.4f  %s\n", q.getProgramName (i).toRawUTF8(), worst, ok ? "OK" : "FAIL");
+        allOk &= ok;
+    }
+
     // UI snapshots
     {
-        p->setCurrentProgram (2); // multiband pump
+        auto findPreset = [&] (const char* name) { return Processor::factoryPresetNames().indexOf (name); };
+        p->setCurrentProgram (findPreset ("Multiband Pump"));
         render (*p, 2.0, "pre-snapshot audio");
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
-        ed->setSize (1140, 720);
+        ed->setSize (1200, 760);
         auto shot = [&] (const juce::String& name)
         {
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (400);
             auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
             juce::File f (outDir + "/" + name + ".png");
             f.deleteFile();
@@ -113,13 +149,16 @@ int main (int argc, char** argv)
             juce::PNGImageFormat().writeImageToStream (img, os);
             std::printf ("wrote %s\n", f.getFullPathName().toRawUTF8());
         };
-        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
-        shot ("ui_volume_multiband");
-        p->setCurrentProgram (5);
+        shot ("ui_simple");
+        ModulePanel::showAdvanced = true;
+        shot ("ui_advanced");
+        ModulePanel::showAdvanced = false;
+        p->setCurrentProgram (findPreset ("Stutter Build (1 Bar)"));
         render (*p, 2.0, "pre-snapshot audio");
-        if (auto* e = dynamic_cast<Editor*> (ed.get())) juce::ignoreUnused (e);
-        juce::MessageManager::getInstance()->runDispatchLoopUntil (300);
-        shot ("ui_after_filter_preset");
+        // click the Time row in the rack
+        for (auto* c : ed->getChildren())
+            if (auto* row = dynamic_cast<ModuleRow*> (c); row != nullptr && row->slot == Time && row->onSelect) row->onSelect (Time);
+        shot ("ui_time");
     }
 
     std::printf ("\n%s\n", allOk ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
